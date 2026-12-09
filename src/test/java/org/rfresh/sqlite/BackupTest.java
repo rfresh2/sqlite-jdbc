@@ -144,7 +144,7 @@ public class BackupTest {
         }
 
         try (SQLiteConnection conn =
-                        JDBC.createConnection("jdbc:sqlite:" + target, new Properties());
+                        JDBC.createConnection("jdbc:rfresh_sqlite:" + target, new Properties());
                 Connection locker = DriverManager.getConnection("jdbc:rfresh_sqlite:" + target);
                 Statement lockStmt = locker.createStatement()) {
             DB db = conn.getDatabase();
