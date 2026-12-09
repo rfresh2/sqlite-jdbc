@@ -841,10 +841,11 @@ public abstract class JDBC3DatabaseMetaData extends CoreDatabaseMetaData {
         return getColumnPrivileges.executeQuery();
     }
 
-    // Column type patterns
-    protected static final Pattern TYPE_INTEGER = Pattern.compile(".*(INT|BOOL).*");
-    protected static final Pattern TYPE_VARCHAR = Pattern.compile(".*(CHAR|CLOB|TEXT|BLOB).*");
-    protected static final Pattern TYPE_FLOAT = Pattern.compile(".*(REAL|FLOA|DOUB|DEC|NUM).*");
+    // Column type patterns, matched with find(). A leading .* was retried from every offset, which
+    // is quadratic in the length of the declared type, and the keyword alone finds the same types.
+    protected static final Pattern TYPE_INTEGER = Pattern.compile("INT|BOOL");
+    protected static final Pattern TYPE_VARCHAR = Pattern.compile("CHAR|CLOB|TEXT|BLOB");
+    protected static final Pattern TYPE_FLOAT = Pattern.compile("REAL|FLOA|DOUB|DEC|NUM");
 
     /**
      * @see java.sql.DatabaseMetaData#getColumns(java.lang.String, java.lang.String,
@@ -1709,7 +1710,10 @@ public abstract class JDBC3DatabaseMetaData extends CoreDatabaseMetaData {
         sql.append("    UNION ALL").append("\n");
         sql.append("    SELECT").append("\n");
         sql.append("      NAME,").append("\n");
-        sql.append("      UPPER(TYPE) AS TYPE").append("\n");
+        // Virtual tables have no root b-tree page; inspecting the schema does not load the module.
+        sql.append("      CASE WHEN TYPE = 'table' AND COALESCE(ROOTPAGE, 0) = 0")
+                .append(" THEN 'VIRTUAL TABLE' ELSE UPPER(TYPE) END AS TYPE")
+                .append("\n");
         sql.append("    FROM").append("\n");
         sql.append("      sqlite_schema").append("\n");
         sql.append("    WHERE").append("\n");
@@ -1761,7 +1765,9 @@ public abstract class JDBC3DatabaseMetaData extends CoreDatabaseMetaData {
                         + "UNION "
                         + "SELECT 'SYSTEM TABLE' AS TABLE_TYPE "
                         + "UNION "
-                        + "SELECT 'GLOBAL TEMPORARY' AS TABLE_TYPE;";
+                        + "SELECT 'GLOBAL TEMPORARY' AS TABLE_TYPE "
+                        + "UNION "
+                        + "SELECT 'VIRTUAL TABLE' AS TABLE_TYPE;";
 
         if (getTableTypes == null) {
             getTableTypes = conn.prepareStatement(sql);

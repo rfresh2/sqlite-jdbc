@@ -2,15 +2,21 @@ package org.rfresh.sqlite;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assumptions.assumeThat;
+import static org.assertj.core.data.Offset.offset;
 
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.DisabledInNativeImage;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 public class ExtensionTest {
     Connection conn;
@@ -140,11 +146,140 @@ public class ExtensionTest {
         rs.close();
     }
 
+    @ParameterizedTest
+    @MethodSource("undefinedAggregateCases")
+    @DisabledInNativeImage // assertj Assumptions do not work in native-image tests
+    public void stdevVarianceUndefinedReturnsNull(String function, String inputSql)
+            throws Exception {
+        Utils.assumeJdbcExtensions(conn);
+        String sql = "SELECT " + function + "(a) FROM (" + inputSql + ") AS t";
+        try (ResultSet rs = stat.executeQuery(sql)) {
+            assertThat(rs.next()).isTrue();
+            assertThat(rs.getObject(1)).isNull();
+            assertThat(rs.wasNull()).isTrue();
+        }
+    }
+
+    static Stream<Arguments> undefinedAggregateCases() {
+        return Stream.of("stdev", "variance")
+                .flatMap(
+                        fn ->
+                                Stream.of(
+                                                "SELECT 1 AS a WHERE 0",
+                                                "SELECT NULL AS a",
+                                                "SELECT NULL AS a UNION ALL SELECT NULL",
+                                                "SELECT 1 AS a",
+                                                "SELECT 1.5 AS a",
+                                                "SELECT NULL AS a UNION ALL SELECT 2 AS a UNION ALL SELECT NULL")
+                                        .map(input -> Arguments.of(fn, input)));
+    }
+
+    @ParameterizedTest
+    @MethodSource("definedAggregateCases")
+    @DisabledInNativeImage // assertj Assumptions do not work in native-image tests
+    public void stdevVarianceDefinedCalculates(String function, String inputSql, double expected)
+            throws Exception {
+        Utils.assumeJdbcExtensions(conn);
+        String sql = "SELECT " + function + "(a) FROM (" + inputSql + ") AS t";
+        try (ResultSet rs = stat.executeQuery(sql)) {
+            assertThat(rs.next()).isTrue();
+            assertThat(rs.getObject(1)).isNotNull();
+            assertThat(rs.wasNull()).isFalse();
+            assertThat(rs.getDouble(1)).isCloseTo(expected, offset(1e-12));
+        }
+    }
+
+    static Stream<Arguments> definedAggregateCases() {
+        return Stream.of(
+                Arguments.of("stdev", "SELECT 1 AS a UNION ALL SELECT 2", Math.sqrt(0.5)),
+                Arguments.of("stdev", "SELECT 5 AS a UNION ALL SELECT 5", 0.0),
+                Arguments.of(
+                        "stdev",
+                        "SELECT 1 AS a UNION ALL SELECT NULL UNION ALL SELECT 2",
+                        Math.sqrt(0.5)),
+                Arguments.of("variance", "SELECT 1 AS a UNION ALL SELECT 2", 0.5),
+                Arguments.of("variance", "SELECT 5 AS a UNION ALL SELECT 5", 0.0),
+                Arguments.of(
+                        "variance", "SELECT 1 AS a UNION ALL SELECT NULL UNION ALL SELECT 2", 0.5));
+    }
+
+    @Test
+    @DisabledInNativeImage // assertj Assumptions do not work in native-image tests
+    @Timeout(value = 10, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    public void modeAndQuartilesOverSortedValues() throws Exception {
+        Utils.assumeJdbcExtensions(conn);
+
+        // mode, lower_quartile and upper_quartile collect their values in a binary
+        // tree that was never balanced, so values arriving in sorted order built a
+        // tree as deep as the number of rows. Inserting took quadratic time, and the
+        // recursive walk over the tree overflowed the native stack and killed the
+        // JVM somewhere between 25k and 100k rows, depending on the stack size.
+        for (String order : new String[] {"asc", "desc"}) {
+            ResultSet rs =
+                    stat.executeQuery(
+                            "with recursive t(x) as (select 1 union all select x + 1 from t where x < 100000) "
+                                    + "select mode(x), lower_quartile(x), upper_quartile(x) "
+                                    + "from (select x from t union all select 4242 order by x "
+                                    + order
+                                    + ")");
+            assertThat(rs.next()).isTrue();
+            assertThat(rs.getLong(1)).isEqualTo(4242);
+            assertThat(rs.getLong(2)).isEqualTo(25000);
+            assertThat(rs.getLong(3)).isEqualTo(75000);
+            rs.close();
+        }
+    }
+
+    @Test
+    @DisabledInNativeImage // assertj Assumptions do not work in native-image tests
+    public void rightstrNegativeLength() throws Exception {
+        Utils.assumeJdbcExtensions(conn);
+
+        // rightstr skips (length - n) characters before copying, so a negative n
+        // made it skip more characters than the value holds and step on past the
+        // terminating nul into adjacent heap. Small values failed with a bogus
+        // SQLITE_NOMEM, large ones crashed the JVM. A negative n now gives an
+        // empty string, the same as leftstr.
+        ResultSet rs = stat.executeQuery("select rightstr('abc', -1), leftstr('abc', -1)");
+        assertThat(rs.next()).isTrue();
+        assertThat(rs.getString(1)).isEqualTo("");
+        assertThat(rs.getString(2)).isEqualTo("");
+        rs.close();
+
+        // non-negative lengths behave as before
+        rs = stat.executeQuery("select rightstr('a£€', 2), rightstr('abc', 5), rightstr('abc', 0)");
+        assertThat(rs.next()).isTrue();
+        assertThat(rs.getString(1)).isEqualTo("£€");
+        assertThat(rs.getString(2)).isEqualTo("abc");
+        assertThat(rs.getString(3)).isEqualTo("");
+        rs.close();
+    }
+
     private void assertReturnsRow(String sql) throws Exception {
         try (ResultSet rs = stat.executeQuery(sql)) {
             assertThat(rs.next()).isTrue();
             rs.getString(1);
         }
+    }
+
+    @Test
+    @DisabledInNativeImage // assertj Assumptions do not work in native-image tests
+    public void modeAndQuartilesKeep64BitIntegers() throws Exception {
+        Utils.assumeJdbcExtensions(conn);
+
+        // mode, lower_quartile and upper_quartile store integer values as 64-bit
+        // but used to read them back as int when producing the result, so anything
+        // outside the 32-bit range came back truncated to its low 32 bits.
+        ResultSet rs =
+                stat.executeQuery(
+                        "with t(x) as (values (-6000000000), (-6000000000), (7),"
+                                + " (5000000000), (5000000000), (5000000000))"
+                                + " select mode(x), lower_quartile(x), upper_quartile(x) from t");
+        assertThat(rs.next()).isTrue();
+        assertThat(rs.getLong(1)).isEqualTo(5000000000L);
+        assertThat(rs.getLong(2)).isEqualTo(-6000000000L);
+        assertThat(rs.getLong(3)).isEqualTo(5000000000L);
+        rs.close();
     }
 
     @Test
